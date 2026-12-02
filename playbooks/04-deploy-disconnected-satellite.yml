@@ -102,7 +102,7 @@
             IdentityFile ~/.ssh/{{ aws_key_name }}.pem
             StrictHostKeyChecking no
             UserKnownHostsFile /dev/null
-            ProxyCommand ssh -i ~/.ssh/{{ aws_key_name }}.pem -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
+            ProxyCommand ssh -i {{ aws_key_name }}.pem -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
         create: true
         mode: "0600"
 
