@@ -39,3 +39,12 @@ Host 10.0.2.181
   UserKnownHostsFile /dev/null
   ProxyCommand ssh -i ~/.ssh/patching-poc.pem -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@52.62.218.11
 # END MANAGED BLOCK 10.0.2.181
+# BEGIN MANAGED BLOCK 10.0.2.103
+Host 10.0.2.103
+  User ec2-user
+  IdentityFile patching-poc.pem
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ProxyCommand ssh -i patching-poc.pem -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.104.64.24
+# END MANAGED BLOCK 10.0.2.103
