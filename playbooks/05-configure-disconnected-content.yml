@@ -43,10 +43,17 @@
 
     - name: Open SSH tunnel to disconnected Satellite API
       ansible.builtin.shell:
+        # Local shell tasks start in the playbook directory. Resolve the shared
+        # relative key path from the project root, as documented for SSH commands.
+        chdir: "{{ playbook_dir }}/.."
         cmd: >
           ssh -f -N
           -L {{ tunnel_local_port }}:{{ disconnected_satellite_private_ip }}:443
           -i {{ aws_ssh_private_key_file | quote }}
+          -o IdentitiesOnly=yes
+          -o BatchMode=yes
+          -o ExitOnForwardFailure=yes
+          -o ConnectTimeout=10
           -o StrictHostKeyChecking=no
           -o UserKnownHostsFile=/dev/null
           ec2-user@{{ satellite_public_ip }}

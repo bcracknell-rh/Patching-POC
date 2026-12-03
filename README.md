@@ -164,10 +164,7 @@ ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 # Creates Dev/QA/Prod lifecycle environments, RHEL10 Content View with
 # errata filters, publishes and promotes CV versions, creates activation
 # keys and host groups. This is where patching content management lives.
-# Before running, open an SSH tunnel to the disconnected Satellite API:
-#   ssh -f -N -L 14443:<disconnected_sat_private_ip>:443 \
-#     -i ./patching-poc.pem -o StrictHostKeyChecking=no \
-#     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
+# Opens its SSH tunnel to the disconnected Satellite API automatically.
 ansible-playbook playbooks/05-configure-disconnected-content.yml
 # Close the tunnel when done:
 #   kill $(lsof -ti tcp:14443) 2>/dev/null
