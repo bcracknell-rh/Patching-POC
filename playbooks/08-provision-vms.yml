@@ -1,12 +1,15 @@
 ---
 # Phase 8: Provision RHEL 10.2 VMs and register to disconnected Satellite
-# Requires: 01-provision-networking.yml, 04-deploy-disconnected-satellite.yml
+# Requires: 01-provision-networking.yml, 04-deploy-disconnected-satellite.yml,
+#           05-configure-disconnected-content.yml (Dev/QA/Prod activation keys)
 # Deploys 3 VMs into the disconnected subnet and registers
 # them to the disconnected Satellite Server (not the connected upstream).
+# Run from the project root: ansible-playbook playbooks/08-provision-vms.yml
 - name: Provision RHEL 10.2 VMs in disconnected subnet
   hosts: localhost
   connection: local
   gather_facts: false
+  any_errors_fatal: true
 
   vars_files:
     - vars/aws.yml
@@ -22,6 +25,7 @@
     rhel10_ami_filter: "RHEL-10.2*_HVM-*-x86_64-*-Access2-*"
     vm_instance_type: t3.medium
     vm_volume_size: 30
+    satellite_remote_execution_public_key_path: /var/lib/foreman-proxy/ssh/id_rsa_foreman_proxy.pub
 
     patching_vms:
       - name: rhel10-dev
@@ -35,6 +39,108 @@
         activation_key: ak-rhel10-prod
 
   tasks:
+    - name: Look up current connected Satellite bastion details
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        instance_ids:
+          - "{{ satellite_instance_id }}"
+      register: connected_satellite_info
+
+    - name: Verify connected Satellite bastion is running with a public IP
+      ansible.builtin.assert:
+        that:
+          - connected_satellite_info.instances | length == 1
+          - connected_satellite_info.instances[0].state.name == 'running'
+          - connected_satellite_info.instances[0].public_ip_address | default('', true) | length > 0
+        fail_msg: >-
+          Connected Satellite {{ satellite_instance_id }} must be running with a public IP
+          before it can be used as the SSH bastion. Start it and rerun this playbook.
+
+    - name: Refresh connected Satellite addresses
+      ansible.builtin.set_fact:
+        satellite_public_ip: "{{ connected_satellite_info.instances[0].public_ip_address }}"
+        satellite_private_ip: "{{ connected_satellite_info.instances[0].private_ip_address }}"
+
+    - name: Save current connected Satellite instance details
+      ansible.builtin.copy:
+        content: |
+          ---
+          satellite_instance_id: "{{ satellite_instance_id }}"
+          satellite_public_ip: "{{ satellite_public_ip }}"
+          satellite_private_ip: "{{ satellite_private_ip }}"
+        dest: "{{ playbook_dir }}/vars/satellite_resources.yml"
+
+    - name: Check SSH on connected Satellite bastion
+      ansible.builtin.wait_for:
+        host: "{{ satellite_public_ip }}"
+        port: 22
+        search_regex: SSH-
+        connect_timeout: 5
+        timeout: 30
+        msg: >-
+          Cannot reach SSH on connected Satellite bastion {{ satellite_public_ip }}:22.
+          Check its security group, public subnet routing, and SSH service.
+
+    - name: Ensure disconnected Satellite in SSH config
+      ansible.builtin.blockinfile:
+        path: "{{ playbook_dir }}/.ssh_config_disconnected"
+        marker: "# {mark} MANAGED BLOCK {{ disconnected_satellite_private_ip }}"
+        block: |
+          Host {{ disconnected_satellite_private_ip }}
+            User ec2-user
+            IdentityFile "{{ aws_ssh_private_key_file }}"
+            IdentitiesOnly yes
+            BatchMode yes
+            ConnectTimeout 10
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+            ProxyCommand ssh -i {{ aws_ssh_private_key_file | quote }} -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
+        create: true
+        mode: "0600"
+
+    - name: Add disconnected Satellite to in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ disconnected_satellite_private_ip }}"
+        groups: disconnected_satellite
+        ansible_connection: ssh
+        ansible_user: ec2-user
+        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
+        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10"
+
+    - name: Wait for SSH on disconnected Satellite via bastion
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+
+    - name: Check Satellite remote execution SSH public key
+      ansible.builtin.stat:
+        path: "{{ satellite_remote_execution_public_key_path }}"
+        get_checksum: false
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+      become: true
+      register: rex_pubkey_stat
+
+    - name: Verify Satellite remote execution SSH public key exists
+      ansible.builtin.assert:
+        that:
+          - rex_pubkey_stat.stat.isreg | default(false)
+        fail_msg: >-
+          Satellite remote execution public key is missing at {{ satellite_remote_execution_public_key_path }}.
+          Complete phase 04 and enable SSH remote execution before provisioning managed VMs.
+
+    - name: Fetch Satellite remote execution SSH public key
+      ansible.builtin.slurp:
+        src: "{{ satellite_remote_execution_public_key_path }}"
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+      become: true
+      register: rex_pubkey
+
+    - name: Verify Satellite remote execution SSH public key is nonempty
+      ansible.builtin.assert:
+        that:
+          - rex_pubkey.content | b64decode | trim | length > 0
+        fail_msg: Satellite remote execution SSH public key is empty.
+
     - name: Create VM security group in disconnected subnet
       amazon.aws.ec2_security_group:
         name: patching-poc-vm-sg
@@ -59,6 +165,12 @@
           name: "{{ rhel10_ami_filter }}"
           architecture: x86_64
       register: rhel10_amis
+
+    - name: Verify a matching RHEL AMI is available
+      ansible.builtin.assert:
+        that:
+          - rhel10_amis.images | length > 0
+        fail_msg: "No AMIs match {{ rhel10_ami_filter }} in {{ aws_region }} for owner {{ rhel10_ami_owner }}."
 
     - name: Set latest RHEL 10.2 AMI fact
       ansible.builtin.set_fact:
@@ -88,6 +200,8 @@
         wait: true
         state: running
       loop: "{{ patching_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
       register: vm_instances
 
     - name: Add VM host entries to SSH config for disconnected subnet
@@ -98,29 +212,39 @@
           Host {{ item.instances[0].private_ip_address }}
             User ec2-user
             IdentityFile "{{ aws_ssh_private_key_file }}"
+            IdentitiesOnly yes
+            BatchMode yes
+            ConnectTimeout 10
             StrictHostKeyChecking no
             UserKnownHostsFile /dev/null
-            ProxyCommand ssh -i {{ aws_ssh_private_key_file | quote }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
+            ProxyCommand ssh -i {{ aws_ssh_private_key_file | quote }} -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
         create: true
         mode: "0600"
       loop: "{{ vm_instances.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
 
     - name: Add VMs to in-memory inventory
       ansible.builtin.add_host:
         name: "{{ item.item.name }}"
         ansible_host: "{{ item.instances[0].private_ip_address }}"
         groups: patching_vms
+        ansible_connection: ssh
         ansible_user: ec2-user
         ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
-        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no"
+        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10"
         activation_key: "{{ item.item.activation_key }}"
         vm_environment: "{{ item.item.environment }}"
+        vm_hostname: "{{ item.item.name }}.{{ satellite_domain }}"
       loop: "{{ vm_instances.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
 
 - name: Register RHEL 10.2 VMs with disconnected Satellite
   hosts: patching_vms
   become: true
   gather_facts: false
+  any_errors_fatal: true
 
   vars_files:
     - vars/aws.yml
@@ -130,9 +254,11 @@
     - ../inventory/group_vars/disconnected_satellite.yml
 
   vars:
-    dsat_server_url: "https://{{ disconnected_satellite_private_ip }}"
+    rhel10_repos:
+      - rhel-10-for-x86_64-baseos-rpms
+      - rhel-10-for-x86_64-appstream-rpms
 
-  tasks:
+  pre_tasks:
     - name: Wait for SSH on VMs via ProxyCommand
       ansible.builtin.wait_for_connection:
         delay: 30
@@ -140,6 +266,18 @@
 
     - name: Gather facts
       ansible.builtin.setup:
+
+  tasks:
+    - name: Set VM hostname
+      ansible.builtin.hostname:
+        name: "{{ vm_hostname }}"
+
+    - name: Add VM hostname to /etc/hosts for private IP resolution
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '.*{{ vm_hostname | regex_escape }}$'
+        line: "{{ ansible_host }} {{ vm_hostname }}"
+        state: present
 
     - name: Add disconnected Satellite to /etc/hosts
       ansible.builtin.lineinfile:
@@ -169,27 +307,36 @@
         activationkey: "{{ activation_key }}"
         state: present
 
-    - name: Disable RHUI repositories (unreachable in disconnected subnet)
-      ansible.builtin.shell: |
-        dnf config-manager --set-disabled '*rhui*' 2>/dev/null || true
-      changed_when: true
+    - name: Enable RHSM repository management
+      ansible.builtin.lineinfile:
+        path: /etc/rhsm/rhsm.conf
+        regexp: '^manage_repos\s*='
+        line: 'manage_repos = 1'
 
-    - name: Fetch Satellite remote execution SSH public key
-      ansible.builtin.command:
-        cmd: cat /var/lib/foreman-proxy/ssh/id_rsa_foreman_proxy.pub
-      register: rex_pubkey
-      delegate_to: "{{ disconnected_satellite_private_ip }}"
-      delegate_facts: false
-      run_once: true
-      vars:
-        ansible_user: ec2-user
-        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
-        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no"
-        ansible_become: true
-      changed_when: false
+    - name: Find RHUI repository files
+      ansible.builtin.find:
+        paths: /etc/yum.repos.d
+        patterns: '*rhui*.repo'
+        file_type: file
+      register: vm_rhui_repo_files
 
-    - name: Enable and start remote execution (SSH)
-      ansible.builtin.authorized_key:
+    - name: Disable RHUI repositories unreachable in disconnected subnet
+      ansible.builtin.replace:
+        path: "{{ item.path }}"
+        regexp: '^([ \t]*enabled[ \t]*=[ \t]*)1([ \t]*(?:#.*)?)$'
+        replace: '\g<1>0\g<2>'
+      loop: "{{ vm_rhui_repo_files.files }}"
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Enable RHEL repositories from disconnected Satellite
+      community.general.rhsm_repository:
+        name: "{{ rhel10_repos }}"
+        state: enabled
+        purge: true
+
+    - name: Authorize Satellite remote execution SSH key
+      ansible.posix.authorized_key:
         user: root
         state: present
-        key: "{{ rex_pubkey.stdout }}"
+        key: "{{ hostvars['localhost'].rex_pubkey.content | b64decode }}"
