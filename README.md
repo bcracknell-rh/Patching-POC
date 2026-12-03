@@ -116,6 +116,11 @@ export ANSIBLE_GALAXY_SERVER_AUTOMATION_HUB_TOKEN="your-token-here"
 
 ## Quick Start
 
+Run the commands below from the project root, with your SSH private key stored
+there. `aws_ssh_private_key_file` in `playbooks/vars/aws.yml` defaults to
+`./{{ aws_key_name }}.pem`; change it to use a different path relative to the
+project root. Generated SSH configurations use that same relative path.
+
 ```bash
 # Install required collections
 ansible-galaxy collection install -r requirements.yml
@@ -148,12 +153,12 @@ ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 
 # After the playbook pauses for Gitea setup, open an SSH tunnel:
 #   ssh -f -N -L 3000:<disconnected_sat_private_ip>:3000 \
-#     -i ~/.ssh/patching-poc.pem -o StrictHostKeyChecking=no \
+#     -i ./patching-poc.pem -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+#     -o StrictHostKeyChecking=no \
 #     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
 # Browse to http://localhost:3000 and complete the install wizard.
-# Then re-run:
-#   ansible-playbook playbooks/04-deploy-disconnected-satellite.yml \
-#     --start-at-task="Check if Gitea API is available (setup completed)"
+# Then rerun from the beginning to rebuild the in-memory inventory:
+#   ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 
 # Phase 5: Configure RHEL10 content on disconnected Satellite
 # Creates Dev/QA/Prod lifecycle environments, RHEL10 Content View with
@@ -161,7 +166,7 @@ ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 # keys and host groups. This is where patching content management lives.
 # Before running, open an SSH tunnel to the disconnected Satellite API:
 #   ssh -f -N -L 14443:<disconnected_sat_private_ip>:443 \
-#     -i ~/.ssh/patching-poc.pem -o StrictHostKeyChecking=no \
+#     -i ./patching-poc.pem -o StrictHostKeyChecking=no \
 #     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
 ansible-playbook playbooks/05-configure-disconnected-content.yml
 # Close the tunnel when done:
@@ -184,7 +189,7 @@ ansible-playbook playbooks/08-provision-vms.yml
 # Phase 9: Configure AAP Workflow
 # Before running, open an SSH tunnel to the AAP API:
 #   ssh -f -N -L 8443:<aap_private_ip>:443 \
-#     -i ~/.ssh/patching-poc.pem -o StrictHostKeyChecking=no \
+#     -i ./patching-poc.pem -o StrictHostKeyChecking=no \
 #     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
 # Verify with: curl -sk https://localhost:8443/api/gateway/v1/ping/
 ansible-playbook playbooks/09-configure-aap-workflow.yml
@@ -193,6 +198,12 @@ ansible-playbook playbooks/09-configure-aap-workflow.yml
 ```
 
 
+
+If the EC2 instances were stopped overnight, start both Satellites before rerunning
+phase 04 from the beginning. It refreshes the connected Satellite's public IP from
+AWS using the saved instance ID, updates `playbooks/vars/satellite_resources.yml`
+and the disconnected SSH configuration, and checks the bastion's SSH service
+before provisioning. This handles public IP changes after stop/start.
 
 ## Credential Variables
 

@@ -21,6 +21,49 @@
     - ../credentials.yml
 
   tasks:
+    # EC2 assigns a new public IP after stop/start unless an Elastic IP is used.
+    - name: Look up current connected Satellite bastion details
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        instance_ids:
+          - "{{ satellite_instance_id }}"
+      register: connected_satellite_info
+
+    - name: Verify connected Satellite bastion is running with a public IP
+      ansible.builtin.assert:
+        that:
+          - connected_satellite_info.instances | length == 1
+          - connected_satellite_info.instances[0].state.name == 'running'
+          - connected_satellite_info.instances[0].public_ip_address | default('', true) | length > 0
+        fail_msg: >-
+          Connected Satellite {{ satellite_instance_id }} must be running with a public IP
+          before it can be used as the SSH bastion. Start it and rerun this playbook.
+
+    - name: Refresh connected Satellite addresses
+      ansible.builtin.set_fact:
+        satellite_public_ip: "{{ connected_satellite_info.instances[0].public_ip_address }}"
+        satellite_private_ip: "{{ connected_satellite_info.instances[0].private_ip_address }}"
+
+    - name: Save current connected Satellite instance details
+      ansible.builtin.copy:
+        content: |
+          ---
+          satellite_instance_id: "{{ satellite_instance_id }}"
+          satellite_public_ip: "{{ satellite_public_ip }}"
+          satellite_private_ip: "{{ satellite_private_ip }}"
+        dest: "{{ playbook_dir }}/vars/satellite_resources.yml"
+
+    - name: Check SSH on connected Satellite bastion
+      ansible.builtin.wait_for:
+        host: "{{ satellite_public_ip }}"
+        port: 22
+        search_regex: SSH-
+        connect_timeout: 5
+        timeout: 30
+        msg: >-
+          Cannot reach SSH on connected Satellite bastion {{ satellite_public_ip }}:22.
+          Check its security group, public subnet routing, and SSH service.
+
     - name: Create disconnected Satellite security group
       amazon.aws.ec2_security_group:
         name: patching-poc-disconnected-satellite-sg
@@ -99,11 +142,11 @@
         block: |
           Host {{ dsat_instance.instances[0].private_ip_address }}
             User ec2-user
-            IdentityFile {{ aws_key_name }}.pem
+            IdentityFile "{{ aws_ssh_private_key_file }}"
             IdentitiesOnly yes
             StrictHostKeyChecking no
             UserKnownHostsFile /dev/null
-            ProxyCommand ssh -i {{ aws_key_name }}.pem -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
+            ProxyCommand ssh -i {{ aws_ssh_private_key_file | quote }} -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
         create: true
         mode: "0600"
 
@@ -112,15 +155,15 @@
         name: "{{ dsat_instance.instances[0].private_ip_address }}"
         groups: disconnected_satellite
         ansible_user: ec2-user
-        ansible_ssh_private_key_file: "{{ aws_key_name }}.pem"
-        ansible_ssh_common_args: "-F {{ playbook_dir }}/.ssh_config_disconnected -o ControlMaster=no"
+        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
+        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no"
 
     - name: Add upstream Satellite to in-memory inventory
       ansible.builtin.add_host:
         name: "{{ satellite_public_ip }}"
         groups: satellite
         ansible_user: ec2-user
-        ansible_ssh_private_key_file: "{{ aws_key_name }}.pem"
+        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
 
 # --- Play 2: Install disconnected Satellite ---
 - name: Install disconnected Satellite Server
@@ -576,6 +619,8 @@
         owner: root
         group: git
         mode: "0640"
+        # Preserve the install lock, generated secrets, and settings saved by Gitea.
+        force: false
 
     - name: Create Gitea systemd service
       ansible.builtin.copy:
@@ -627,6 +672,25 @@
         status_code: [200, 404]
       register: gitea_api_check
 
+    - name: Allow Gitea to save configuration during initial setup
+      ansible.builtin.file:
+        path: /etc/gitea/app.ini
+        owner: root
+        group: git
+        mode: "0660"
+      when: gitea_api_check.status == 404
+
+    - name: Restrict Gitea configuration permissions after setup
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        owner: root
+        group: git
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: /etc/gitea/app.ini, mode: "0640" }
+        - { path: /etc/gitea, mode: "0750" }
+      when: gitea_api_check.status == 200
+
     - name: Prompt to complete Gitea setup via GUI
       ansible.builtin.fail:
         msg: |
@@ -634,15 +698,17 @@
           Open an SSH tunnel and complete setup in your browser:
 
             ssh -f -N -L 3000:{{ disconnected_satellite_private_ip }}:3000 \
-              -i patching-poc.pem -o StrictHostKeyChecking=no \
-              -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
+              -i {{ aws_ssh_private_key_file | quote }} \
+              -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              ec2-user@{{ satellite_public_ip }}
 
           Then browse to http://localhost:3000 and complete the install wizard.
           Admin user: {{ gitea_admin_user }}
           Admin email: {{ gitea_admin_email }}
 
-          Re-run this playbook from:
-            --start-at-task="Check if Gitea API is available (setup completed)"
+          After completing setup, rerun from the beginning to rebuild the in-memory inventory:
+            ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
       when: gitea_api_check.status == 404
 
     - name: Create patching-poc organization in Gitea
@@ -684,6 +750,8 @@
             Repository:   http://{{ disconnected_satellite_hostname }}:{{ gitea_http_port }}/{{ gitea_org_name }}/patching-poc-playbooks.git
           To access from desktop, open an SSH tunnel:
             ssh -f -N -L 3000:{{ disconnected_satellite_private_ip }}:3000 \
-              -i patching-poc.pem -o StrictHostKeyChecking=no \
-              -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
+              -i {{ aws_ssh_private_key_file | quote }} \
+              -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+              -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              ec2-user@{{ satellite_public_ip }}
             Then browse: http://localhost:3000
