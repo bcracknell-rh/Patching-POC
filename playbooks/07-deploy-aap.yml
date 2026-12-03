@@ -23,6 +23,24 @@
     - ../credentials.yml
 
   tasks:
+    - name: Check rsync is available on controller
+      ansible.builtin.command:
+        argv:
+          - rsync
+          - --version
+      register: aap_controller_rsync
+      changed_when: false
+      failed_when: false
+
+    - name: Verify controller has rsync installed
+      ansible.builtin.assert:
+        that:
+          - aap_controller_rsync.rc == 0
+        fail_msg: >-
+          Install rsync on the Ansible controller before running phase 07
+          (for example, sudo dnf install rsync or sudo apt-get install rsync).
+          The playbook installs rsync on the AAP host automatically.
+
     - name: Verify AAP setup bundle path is configured
       ansible.builtin.assert:
         that:

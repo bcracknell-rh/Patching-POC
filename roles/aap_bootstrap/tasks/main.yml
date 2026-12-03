@@ -67,6 +67,7 @@
       - python3-pip
       - python3-requests
       - podman
+      - rsync
       - firewalld
       - wget
     state: present
@@ -118,10 +119,41 @@
         state: directory
         mode: "0755"
 
-    - name: Copy AAP 2.7 setup bundle to host
-      ansible.builtin.copy:
-        src: "{{ aap_setup_bundle_local_path }}"
-        dest: "{{ aap_installer_root }}/{{ aap_setup_bundle_local_path | basename }}"
+    - name: Transfer AAP 2.7 setup bundle with rsync
+      ansible.builtin.command:
+        # Explicit cwd keeps the SSH config, identity file, and ProxyCommand
+        # relative to the project root without a separate wrapper script.
+        chdir: "{{ playbook_dir }}/.."
+        argv:
+          - rsync
+          - --times
+          - --partial
+          - --partial-dir=.rsync-partial
+          - --delay-updates
+          - --timeout=300
+          - --protect-args
+          - --rsync-path=sudo -n rsync
+          - --out-format=<<CHANGED>>%i %n%L
+          - >-
+            --rsh=ssh -i {{ aws_ssh_private_key_file | quote }}
+            -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10
+            -o Compression=no
+            -p {{ hostvars[inventory_hostname].ansible_port | default(22) }}
+            {{ hostvars[inventory_hostname].ansible_ssh_common_args | default('') }}
+            {{ hostvars[inventory_hostname].ansible_ssh_extra_args | default('') }}
+          - --
+          - "{{ aap_setup_bundle_local_path }}"
+          - "{{ hostvars[inventory_hostname].ansible_user | default('ec2-user') }}@{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}:{{ aap_installer_root }}/{{ aap_setup_bundle_local_path | basename }}"
+      delegate_to: localhost
+      become: false
+      register: aap_bundle_rsync
+      changed_when: "'<<CHANGED>>' in (aap_bundle_rsync.stdout | default(''))"
+
+    - name: Set transferred bundle ownership and permissions
+      ansible.builtin.file:
+        path: "{{ aap_installer_root }}/{{ aap_setup_bundle_local_path | basename }}"
+        owner: root
+        group: root
         mode: "0644"
 
     - name: Extract AAP 2.7 setup bundle
