@@ -7,7 +7,7 @@
 #
 # AAP has no public IP. Before running this phase, open an SSH tunnel:
 #   ssh -f -N -L 8443:<aap_private_ip>:443 \
-#     -i ~/.ssh/patching-poc.pem -o StrictHostKeyChecking=no \
+#     -i ./patching-poc.pem -o StrictHostKeyChecking=no \
 #     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
 # Then set aap_tunnel_url to https://localhost:8443 below (or via extra-vars).
 #
@@ -99,7 +99,7 @@
         credential_type: "Machine"
         inputs:
           username: ec2-user
-          ssh_key_data: "{{ lookup('file', '~/.ssh/' + aws_key_name + '.pem') }}"
+          ssh_key_data: "{{ lookup('file', playbook_dir ~ '/../' ~ aws_ssh_private_key_file) }}"
           become_method: sudo
         state: present
 
@@ -121,8 +121,8 @@
       delegate_facts: false
       vars:
         ansible_user: ec2-user
-        ansible_ssh_private_key_file: "~/.ssh/patching-poc.pem"
-        ansible_ssh_common_args: "-F {{ playbook_dir }}/.ssh_config_disconnected -o ControlMaster=no"
+        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
+        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no"
       changed_when: true
 
     - name: Create project from Gitea repository

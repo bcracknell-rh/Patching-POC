@@ -1,5 +1,7 @@
 plans/
 
+manifest.zip
+
 # Ansible
 collections/
 *.retry
@@ -16,3 +18,4 @@ playbooks/vars/satellite_resources.yml
 
 # SSH keys
 *.pem
+*.pub

@@ -24,7 +24,7 @@
         name: "{{ satellite_public_ip }}"
         groups: satellite
         ansible_user: ec2-user
-        ansible_ssh_private_key_file: "~/.ssh/{{ aws_key_name }}.pem"
+        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
         ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 
     - name: Ensure disconnected Satellite in SSH config
@@ -34,10 +34,10 @@
         block: |
           Host {{ disconnected_satellite_private_ip }}
             User ec2-user
-            IdentityFile ~/.ssh/{{ aws_key_name }}.pem
+            IdentityFile "{{ aws_ssh_private_key_file }}"
             StrictHostKeyChecking no
             UserKnownHostsFile /dev/null
-            ProxyCommand ssh -i ~/.ssh/{{ aws_key_name }}.pem -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
+            ProxyCommand ssh -i {{ aws_ssh_private_key_file | quote }} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
         create: true
         mode: "0600"
 
@@ -46,8 +46,8 @@
         name: "{{ disconnected_satellite_private_ip }}"
         groups: disconnected_satellite
         ansible_user: ec2-user
-        ansible_ssh_private_key_file: "~/.ssh/{{ aws_key_name }}.pem"
-        ansible_ssh_common_args: "-F {{ playbook_dir }}/.ssh_config_disconnected -o ControlMaster=no"
+        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
+        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no"
 
 # --- Play 2: Fetch cvemap from connected Satellite ---
 - name: Fetch cvemap.xml from connected Satellite

@@ -46,7 +46,7 @@
         cmd: >
           ssh -f -N
           -L {{ tunnel_local_port }}:{{ disconnected_satellite_private_ip }}:443
-          -i ~/.ssh/{{ aws_key_name }}.pem
+          -i {{ aws_ssh_private_key_file | quote }}
           -o StrictHostKeyChecking=no
           -o UserKnownHostsFile=/dev/null
           ec2-user@{{ satellite_public_ip }}
