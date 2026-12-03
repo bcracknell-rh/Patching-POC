@@ -190,6 +190,9 @@ ansible-playbook playbooks/07-deploy-aap.yml
 
 # Phase 8: Provision RHEL 10.2 VMs in disconnected subnet
 # VMs register to the disconnected Satellite, not the CDN
+# Requires phase 05 activation keys for Dev/QA/Prod. Refreshes the bastion IP
+# and verifies the Satellite remote-execution key before provisioning VMs.
+# Uses private hostnames and Satellite repositories with RHUI disabled.
 ansible-playbook playbooks/08-provision-vms.yml
 
 # Phase 9: Configure AAP Workflow
