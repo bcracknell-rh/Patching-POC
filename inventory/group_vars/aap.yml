@@ -5,6 +5,12 @@ aap_ami_filter: "RHEL-10.2*_HVM-*-x86_64-*-Access2-*"
 aap_ami_owner: "309956199498"
 
 aap_version: "2.7"
+# Resolve relative bundle paths from the project root; ~/ and absolute paths
+# remain supported. This controller path is not written into the SSH config.
+aap_setup_bundle_local_path: >-
+  {{ (aap_setup_bundle_path | expanduser)
+     if (aap_setup_bundle_path | expanduser) is abs
+     else playbook_dir ~ '/../' ~ aap_setup_bundle_path }}
 aap_repos:
   - rhel-10-for-x86_64-baseos-rpms
   - rhel-10-for-x86_64-appstream-rpms
