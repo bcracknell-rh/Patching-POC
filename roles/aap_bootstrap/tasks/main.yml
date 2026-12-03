@@ -27,6 +27,28 @@
     activationkey: "{{ aap_activation_key }}"
     state: present
 
+- name: Enable RHSM repository management
+  ansible.builtin.lineinfile:
+    path: /etc/rhsm/rhsm.conf
+    regexp: '^manage_repos\s*='
+    line: 'manage_repos = 1'
+
+- name: Find RHUI repository files
+  ansible.builtin.find:
+    paths: /etc/yum.repos.d
+    patterns: '*rhui*.repo'
+    file_type: file
+  register: aap_rhui_repo_files
+
+- name: Disable RHUI repositories unreachable in disconnected subnet
+  ansible.builtin.replace:
+    path: "{{ item.path }}"
+    regexp: '^([ \t]*enabled[ \t]*=[ \t]*)1([ \t]*(?:#.*)?)$'
+    replace: '\g<1>0\g<2>'
+  loop: "{{ aap_rhui_repo_files.files }}"
+  loop_control:
+    label: "{{ item.path }}"
+
 - name: Enable required repositories for AAP 2.7
   community.general.rhsm_repository:
     name: "{{ aap_repos }}"
@@ -38,16 +60,12 @@
     cmd: dnf clean all
   changed_when: true
 
-- name: Disable RHUI repositories (unreachable in disconnected subnet)
-  ansible.builtin.shell: |
-    dnf config-manager --set-disabled '*rhui*' 2>/dev/null || true
-  changed_when: true
-
 - name: Install prerequisite packages for containerized AAP
   ansible.builtin.dnf:
     name:
       - ansible-core
       - python3-pip
+      - python3-requests
       - podman
       - firewalld
       - wget
@@ -74,85 +92,111 @@
   ansible.builtin.hostname:
     name: "{{ aap_hostname }}"
 
-- name: Add hostname to /etc/hosts for loopback resolution
+- name: Add hostname to /etc/hosts for private IP resolution
   ansible.builtin.lineinfile:
     path: /etc/hosts
     regexp: '.*{{ aap_hostname }}$'
-    line: "127.0.0.1 {{ aap_hostname }}"
+    line: "{{ ansible_default_ipv4.address }} {{ aap_hostname }}"
     state: present
-
-- name: Create installation directory
-  ansible.builtin.file:
-    path: /opt/aap-installer
-    state: directory
-    mode: "0755"
-
-- name: Copy AAP 2.7 setup bundle to host
-  ansible.builtin.copy:
-    src: "{{ aap_setup_bundle_path }}"
-    dest: "/opt/aap-installer/{{ aap_setup_bundle_path | basename }}"
-    mode: "0644"
-  when: aap_setup_bundle_path is defined
-
-- name: Extract AAP 2.7 setup bundle
-  ansible.builtin.unarchive:
-    src: "/opt/aap-installer/{{ aap_setup_bundle_path | basename }}"
-    dest: /opt/aap-installer
-    remote_src: true
-    creates: /opt/aap-installer/ansible-automation-platform-containerized-setup-bundle-2.7
-  when: aap_setup_bundle_path is defined
-
-- name: Find extracted installer directory
-  ansible.builtin.find:
-    paths: /opt/aap-installer
-    patterns: "ansible-automation-platform-containerized-setup*"
-    file_type: directory
-  register: installer_dirs
-
-- name: Set installer directory fact
-  ansible.builtin.set_fact:
-    aap_installer_dir: "{{ (installer_dirs.files | sort(attribute='path') | last).path }}"
-  when: installer_dirs.files | length > 0
 
 - name: Check if AAP is already installed and running
   ansible.builtin.uri:
     url: "https://127.0.0.1/api/gateway/v1/ping/"
     validate_certs: false
     status_code: 200
+    timeout: 10
   register: aap_precheck
-  ignore_errors: true
+  failed_when: false
+  changed_when: false
 
-- name: Template AAP installer inventory
-  ansible.builtin.template:
-    src: inventory.j2
-    dest: "{{ aap_installer_dir }}/inventory"
-    owner: ec2-user
-    group: ec2-user
-    mode: "0600"
-  when: aap_precheck is failed
+- name: Install AAP from disconnected setup bundle when not already running
+  when: aap_precheck.status | default(-1) != 200
+  block:
+    - name: Create installation directory
+      ansible.builtin.file:
+        path: "{{ aap_installer_root }}"
+        state: directory
+        mode: "0755"
 
-- name: Set ownership of installer directory to ec2-user
-  ansible.builtin.file:
-    path: "{{ aap_installer_dir }}"
-    owner: ec2-user
-    group: ec2-user
-    recurse: true
-  when: aap_precheck is failed
+    - name: Copy AAP 2.7 setup bundle to host
+      ansible.builtin.copy:
+        src: "{{ aap_setup_bundle_local_path }}"
+        dest: "{{ aap_installer_root }}/{{ aap_setup_bundle_local_path | basename }}"
+        mode: "0644"
 
-- name: Run AAP 2.7 containerized installer
-  ansible.builtin.command:
-    cmd: ansible-playbook -i inventory ansible.containerized_installer.install
-    chdir: "{{ aap_installer_dir }}"
-  become: true
-  become_user: ec2-user
-  register: aap_install
-  async: 3600
-  poll: 60
-  when: aap_precheck is failed
+    - name: Extract AAP 2.7 setup bundle
+      ansible.builtin.unarchive:
+        src: "{{ aap_installer_root }}/{{ aap_setup_bundle_local_path | basename }}"
+        dest: "{{ aap_installer_root }}"
+        remote_src: true
+        list_files: true
+      register: aap_bundle_extract
+
+    - name: Identify installer directory from the selected archive
+      ansible.builtin.set_fact:
+        aap_bundle_roots: >-
+          {{ aap_bundle_extract.files
+             | map('regex_replace', '^[.]/', '')
+             | map('regex_replace', '/.*$', '')
+             | reject('equalto', '') | unique | list }}
+
+    - name: Verify archive contains one compatible containerized setup bundle
+      ansible.builtin.assert:
+        that:
+          - aap_bundle_roots | length == 1
+          - aap_bundle_roots[0] is match('^ansible-automation-platform-containerized-setup-bundle-' ~ (aap_version | regex_escape) ~ '([.-]|$)')
+        fail_msg: "Expected one AAP {{ aap_version }} containerized setup bundle directory in the selected archive."
+
+    - name: Set installer directory fact
+      ansible.builtin.set_fact:
+        aap_installer_dir: "{{ aap_installer_root }}/{{ aap_bundle_roots[0] }}"
+
+    - name: Check offline bundle directories
+      ansible.builtin.stat:
+        path: "{{ aap_installer_dir }}/bundle/{{ item }}"
+      loop:
+        - images
+        - collections
+      register: aap_bundle_structure
+
+    - name: Verify offline images and collections are present
+      ansible.builtin.assert:
+        that:
+          - item.stat.isdir | default(false)
+        fail_msg: "Missing {{ item.item }} in {{ aap_installer_dir }}/bundle. Use the offline setup bundle."
+      loop: "{{ aap_bundle_structure.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Template AAP installer inventory
+      ansible.builtin.template:
+        src: inventory.j2
+        dest: "{{ aap_installer_dir }}/inventory"
+        owner: "{{ aap_install_user }}"
+        group: "{{ aap_install_user }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Set ownership of installer directory to installation user
+      ansible.builtin.file:
+        path: "{{ aap_installer_dir }}"
+        owner: "{{ aap_install_user }}"
+        group: "{{ aap_install_user }}"
+        recurse: true
+
+    - name: Run AAP 2.7 containerized installer
+      ansible.builtin.command:
+        cmd: ansible-playbook -i inventory ansible.containerized_installer.install
+        chdir: "{{ aap_installer_dir }}"
+      become: true
+      become_user: "{{ aap_install_user }}"
+      register: aap_install
+      async: 3600
+      poll: 60
 
 - name: Wait for AAP Controller to be accessible
   ansible.builtin.uri:
-    url: "https://{{ ansible_host }}/api/gateway/v1/ping/"
+    url: "https://127.0.0.1/api/gateway/v1/ping/"
     validate_certs: false
     status_code: 200
   register: aap_ping
