@@ -27,11 +27,7 @@ postgresql_admin_password='{{ aap_pg_password }}'
 
 redis_mode=standalone
 
-{% if registry_username | default("") | length > 0 %}
-registry_url='registry.redhat.io'
-registry_username='{{ registry_username }}'
-registry_password='{{ registry_password }}'
-{% endif %}
+# Registry credentials are deliberately omitted for this disconnected install.
 
 # Platform gateway
 gateway_admin_password='{{ aap_admin_password }}'
