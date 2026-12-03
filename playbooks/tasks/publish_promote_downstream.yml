@@ -66,7 +66,7 @@
     state: present
   when: not (cv_version_already_exists | bool)
 
-- name: "Promote CV to {{ item }}"
+- name: "Promote CV to lifecycle environments"
   redhat.satellite.content_view_version:
     server_url: "{{ disconnected_sat_api }}"
     username: "{{ disconnected_satellite_admin_user }}"
