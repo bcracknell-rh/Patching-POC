@@ -60,7 +60,7 @@ AAP never reaches the internet at runtime. Everything it needs is either in the 
 
 | AAP dependency             | How it is supplied                                                                                                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Initial install            | AAP 2.7 containerized setup bundle copied via bastion; `bundle_install=true` ([inventory.j2](roles/aap_bootstrap/templates/inventory.j2))                                                                                                                                                               |
+| Initial install            | AAP 2.7 containerized setup bundle transferred using rsync through the bastion; `bundle_install=true` ([inventory.j2](roles/aap_bootstrap/templates/inventory.j2))                                                                                                                                                               |
 | RHEL 10 EUS + AAP 2.7 RPMs | Enable repos on connected Satellite, ISS to disconnected; register AAP with a Satellite activation key (not CDN RHSM)                                                                                                                                                                                   |
 | Execution environments     | Default EEs ship inside the setup bundle; custom EEs built on the connected side with `ansible-builder`, `podman save`, transferred in                                                                                                                                                                  |
 | Ansible collections        | Downloaded on connected side (`ansible-galaxy collection download`), published into **Private Automation Hub** on AAP (`ansible-galaxy collection publish`), then baked into a custom EE or pulled by Controller at project sync. ISS does **not** carry collections â€” Private Hub is the supply chain. |
@@ -90,6 +90,7 @@ Operators reach the AAP UI through the connected Satellite (bastion) or a VPN â€
 - Ensure Activation Key has the correct repos added to it. Check through the `inventory/groups_vars/aap.yml` and `satellite.yml` for the repos to add.
 - SSH key pair named `patching-poc` in your AWS region with the .pem file downloaded into the root of this repo
 - Ansible Core 2.16+ installed locally
+- `rsync` installed on the Ansible controller (`sudo dnf install rsync` or `sudo apt-get install rsync`). Playbook 07 installs it on the AAP host.
 - Vault password file for encrypted credentials
 - Red Hat Automation Hub API token (see below)
 - Download the latest AAP bundle here: [https://access.redhat.com/downloads/content/480/ver=2.7/rhel---10/2.7/x86_64/product-software](https://access.redhat.com/downloads/content/480/ver=2.7/rhel---10/2.7/x86_64/product-software) and set its location in `credentials.yml`
@@ -170,13 +171,21 @@ ansible-playbook playbooks/05-configure-disconnected-content.yml
 #   kill $(lsof -ti tcp:14443) 2>/dev/null
 
 # Phase 6: Sync Lightspeed vulnerability data (cvemap.xml)
-# Transfers CVE data from connected Satellite to disconnected Satellite.
+# Refreshes the bastion address, downloads CVE data on the connected Satellite,
+# and transfers it downstream through temporary controller storage.
+# The disconnected Satellite automatically detects and publishes the file.
 # Re-run periodically (e.g. weekly) to keep vulnerability data current.
 ansible-playbook playbooks/06-sync-lightspeed-data.yml
 
 # Phase 7: Deploy AAP 2.7 Controller in the disconnected subnet
-# AAP has no public IP; SSH via ProxyJump through the connected Satellite.
+# AAP has no public IP; SSH via ProxyCommand through the connected Satellite.
 # Registered to the disconnected Satellite (not CDN).
+# Refreshes the bastion IP and checks local rsync and aap_setup_bundle_path before provisioning.
+# Bundle paths can be relative to the project root, absolute, or start with ~/.
+# Transfers the compressed bundle with rsync over SSH, retaining partial files
+# in .rsync-partial for reuse after an interrupted transfer. Rerun phase 07 to retry.
+# Uses bundled images/collections without registry credentials. Healthy installs
+# skip bundle extraction, inventory regeneration, and installer execution.
 ansible-playbook playbooks/07-deploy-aap.yml
 
 # Phase 8: Provision RHEL 10.2 VMs in disconnected subnet
