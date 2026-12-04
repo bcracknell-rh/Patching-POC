@@ -17,3 +17,8 @@ aap_repos:
   - ansible-automation-platform-2.7-for-rhel-10-x86_64-rpms
 
 aap_activation_key: "ak-aap"
+
+# Rootless job containers must not overlap the AWS VPC (10.0.0.0/16).
+# Controller's default slirp4netns subnet is 10.0.2.0/24.
+aap_ee_network_cidr: 192.168.250.0/24
+aap_controller_container_label: level:s0:c100,c200
