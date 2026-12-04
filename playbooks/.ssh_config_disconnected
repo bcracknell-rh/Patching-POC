@@ -44,7 +44,53 @@ Host 10.0.2.103
   User ec2-user
   IdentityFile "./patching-poc.pem"
   IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 10
   StrictHostKeyChecking no
   UserKnownHostsFile /dev/null
-  ProxyCommand ssh -i ./patching-poc.pem -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.25.86.148
+  ProxyCommand ssh -i ./patching-poc.pem -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.25.53.63
 # END MANAGED BLOCK 10.0.2.103
+# BEGIN MANAGED BLOCK 10.0.2.98
+Host 10.0.2.98
+  User ec2-user
+  IdentityFile "./patching-poc.pem"
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 10
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ProxyCommand ssh -i ./patching-poc.pem -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.25.53.63
+# END MANAGED BLOCK 10.0.2.98
+# BEGIN MANAGED BLOCK 10.0.2.193
+Host 10.0.2.193
+  User ec2-user
+  IdentityFile "./patching-poc.pem"
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 10
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ProxyCommand ssh -i ./patching-poc.pem -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.25.53.63
+# END MANAGED BLOCK 10.0.2.193
+# BEGIN MANAGED BLOCK 10.0.2.177
+Host 10.0.2.177
+  User ec2-user
+  IdentityFile "./patching-poc.pem"
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 10
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ProxyCommand ssh -i ./patching-poc.pem -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.25.53.63
+# END MANAGED BLOCK 10.0.2.177
+# BEGIN MANAGED BLOCK 10.0.2.127
+Host 10.0.2.127
+  User ec2-user
+  IdentityFile "./patching-poc.pem"
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 10
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  ProxyCommand ssh -i ./patching-poc.pem -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@3.25.53.63
+# END MANAGED BLOCK 10.0.2.127

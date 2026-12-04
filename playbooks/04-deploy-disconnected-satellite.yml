@@ -706,6 +706,8 @@
           Then browse to http://localhost:3000 and complete the install wizard.
           Admin user: {{ gitea_admin_user }}
           Admin email: {{ gitea_admin_email }}
+          Set the Gitea admin password to the same value as satellite_admin_password
+          in credentials.yml. The playbooks use this password to authenticate to Gitea.
 
           After completing setup, rerun from the beginning to rebuild the in-memory inventory:
             ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
