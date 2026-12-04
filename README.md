@@ -2,6 +2,8 @@
 
 Automated patching workflow for RHEL 10.2 VMs using **Red Hat Satellite 6.19**, **Ansible Automation Platform 2.7**, and **Red Hat Lightspeed** in AWS.
 
+For a concise implementation handoff and fresh LLM chats, read [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md).
+
 ## Architecture
 
 This POC is designed for a **disconnected environment**. The connected Satellite is content ingress only. AAP, the downstream Satellite, and all RHEL hosts live in a private subnet with no internet access.
@@ -78,7 +80,7 @@ AAP never reaches the internet at runtime. Everything it needs is either in the 
 
 Operators reach the AAP UI through the connected Satellite (bastion) or a VPN — AAP has no public IP.
 
-> **Note:** Phase 08 (AAP workflow configuration) requires an SSH local port forward to reach the AAP API from the desktop since AAP has no public IP. See the Quick Start section for the tunnel command.
+> **Note:** Phase 09 opens an SSH local port forward to the AAP API automatically since AAP has no public IP. It refreshes infrastructure addresses from AWS before connecting.
 
 
 
@@ -158,6 +160,8 @@ ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 #     -o StrictHostKeyChecking=no \
 #     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
 # Browse to http://localhost:3000 and complete the install wizard.
+# Use gitea_admin_user/gitea_admin_password from credentials.yml for the admin
+# account. If gitea_admin_password is omitted, the playbooks use satellite_admin_password.
 # Then rerun from the beginning to rebuild the in-memory inventory:
 #   ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 
@@ -196,14 +200,21 @@ ansible-playbook playbooks/07-deploy-aap.yml
 ansible-playbook playbooks/08-provision-vms.yml
 
 # Phase 9: Configure AAP Workflow
-# Before running, open an SSH tunnel to the AAP API:
-#   ssh -f -N -L 8443:<aap_private_ip>:443 \
-#     -i ./patching-poc.pem -o StrictHostKeyChecking=no \
-#     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
-# Verify with: curl -sk https://localhost:8443/api/gateway/v1/ping/
+# Requires phases 04/05/07/08 complete, with both Satellites and AAP running.
+# Refreshes all three infrastructure instances by saved EC2 ID, updates the
+# saved addresses and SSH config, checks SSH/Gitea, and opens the AAP API tunnel.
+# Repairs job-container networking if needed, restarting Controller task/web
+# services only when its subnet changes, then retries the project sync.
+# Copies the four patch-*.yml runtime playbooks from this checkout to Gitea;
+# preserves repository history and only commits changed content.
 ansible-playbook playbooks/09-configure-aap-workflow.yml
-# Close the tunnel when done:
-#   kill $(lsof -ti tcp:8443) 2>/dev/null
+# The managed tunnel remains available at https://localhost:8443 for the UI.
+# Reruns reopen it using the refreshed addresses. Close it when done:
+#   ssh -S /tmp/patching-poc-aap-<aap_instance_id>-8443 -O exit ec2-user@<satellite_public_ip>
+# To use an existing tunnel or another API endpoint instead:
+#   ansible-playbook playbooks/09-configure-aap-workflow.yml \
+#     -e aap_tunnel_url=https://localhost:8443
+# Or choose a free local port with -e aap_tunnel_local_port=9443.
 ```
 
 
@@ -234,11 +245,21 @@ registry_password: ""
 satellite_admin_password: "CHANGE_ME"
 satellite_manifest_path: "/tmp/manifest.zip"
 
+# Gitea (must match the account created during phase 04 browser setup)
+gitea_admin_user: "gitea-admin"
+gitea_admin_password: "CHANGE_ME"
+
 # AWS
 aws_key_name: patching-poc
 
 
 ```
+
+Gitea maintains its own account password. For an existing installation, set
+`gitea_admin_user` and `gitea_admin_password` in `credentials.yml` to the login
+that works in Gitea. If the password variable is omitted, phases 04 and 09 fall
+back to `satellite_admin_password`; this works only if the Gitea account uses that
+same password. Updating `credentials.yml` does not reset the Gitea account.
 
 
 
@@ -254,6 +275,21 @@ The AAP Workflow Template "RHEL 10 Patching Cadence" executes:
 6. Promote to Prod -> Apply errata to Prod hosts -> Validate
 
 Scheduled to run weekly on Tuesdays at 06:00 UTC.
+
+Apply and validation templates are limited to their Satellite lifecycle groups
+(`lce_Dev`, `lce_QA`, `lce_Prod`). The inventory uses a built-in Satellite
+credential; runtime jobs use a separate credential that injects the downstream
+Satellite URL and credentials. AAP must already have an offline execution
+environment containing the runtime collections, including `redhat.satellite`;
+phase 09 does not build or provision that environment.
+
+Controller's rootless job containers default to `10.0.2.0/24`, which overlaps
+this project's AWS private subnet. `aap_ee_network_cidr` in
+`inventory/group_vars/aap.yml` defaults to `192.168.250.0/24`; keep it outside
+your routed networks. Phase 07 supplies it to the installer, and phases 07/09
+repair existing Controller settings while preserving other container options.
+Changing the subnet restarts Controller task/web services. This prevents project
+updates from failing with `No route to host` when connecting to Gitea.
 
 ## Red Hat Lightspeed Integration
 
