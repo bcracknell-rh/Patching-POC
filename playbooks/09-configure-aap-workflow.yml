@@ -1,15 +1,13 @@
 ---
 # Phase 9: Configure AAP Workflow Template for Patching Cadence
-# Requires: 07-deploy-aap.yml (creates aap_resources.yml with aap_private_ip)
+# Requires: phases 04 (Gitea), 05 (content), 07 (AAP), and 08 (managed VMs)
 #
 # This playbook configures AAP with the job templates and workflow
 # needed for the Dev -> QA -> Prod patching lifecycle.
 #
-# AAP has no public IP. Before running this phase, open an SSH tunnel:
-#   ssh -f -N -L 8443:<aap_private_ip>:443 \
-#     -i ./patching-poc.pem -o StrictHostKeyChecking=no \
-#     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
-# Then set aap_tunnel_url to https://localhost:8443 below (or via extra-vars).
+# Refreshes instance addresses from AWS and opens an API tunnel via the bastion.
+# Set aap_tunnel_url to use an existing reachable API endpoint instead.
+# Run from the project root: ansible-playbook playbooks/09-configure-aap-workflow.yml
 #
 # AAP 2.7 uses:
 #   - ansible.platform for Gateway resources (organizations, RBAC)
@@ -18,21 +16,33 @@
   hosts: localhost
   connection: local
   gather_facts: false
+  any_errors_fatal: true
 
   vars_files:
     - vars/aws.yml
-    - vars/aws_resources.yml
     - vars/satellite_resources.yml
     - vars/disconnected_satellite_resources.yml
     - vars/aap_resources.yml
     - ../inventory/group_vars/all.yml
+    - ../inventory/group_vars/aap.yml
     - ../inventory/group_vars/disconnected_satellite.yml
     - ../credentials.yml
 
   vars:
-    aap_gw_url: "{{ aap_tunnel_url | default('https://localhost:8443') }}"
+    aap_tunnel_local_port: 8443
+    aap_gw_url: "{{ aap_tunnel_url | default('https://localhost:' ~ aap_tunnel_local_port) }}"
+    aap_tunnel_control_path: "/tmp/patching-poc-aap-{{ aap_instance_id }}-{{ aap_tunnel_local_port }}"
+    workflow_ssh_key_path: >-
+      {{ (aws_ssh_private_key_file | expanduser)
+         if (aws_ssh_private_key_file | expanduser) is abs
+         else playbook_dir ~ '/../' ~ aws_ssh_private_key_file }}
+    gitea_admin_user: gitea-admin
+    # credentials.yml can override these with the account created in Gitea's
+    # browser setup. Gitea does not synchronize its password with Satellite.
+    gitea_admin_password: "redhat"
     gitea_url: "http://{{ disconnected_satellite_hostname }}:3000"
     gitea_repo_url: "{{ gitea_url }}/patching-poc/patching-poc-playbooks.git"
+    gitea_local_repo_url: http://127.0.0.1:3000/patching-poc/patching-poc-playbooks.git
 
   module_defaults:
     group/ansible.platform.gateway:
@@ -45,6 +55,255 @@
       controller_username: "{{ aap_admin_user }}"
       controller_password: "{{ aap_admin_password }}"
       validate_certs: false
+
+  pre_tasks:
+    - name: Check managed-host SSH private key on controller
+      ansible.builtin.stat:
+        path: "{{ workflow_ssh_key_path }}"
+        get_checksum: false
+      register: workflow_ssh_key
+
+    - name: Verify managed-host SSH private key is readable
+      ansible.builtin.assert:
+        that:
+          - workflow_ssh_key.stat.isreg | default(false)
+          - workflow_ssh_key.stat.readable | default(false)
+        fail_msg: >-
+          SSH private key is missing or unreadable at {{ workflow_ssh_key_path }}.
+          Relative aws_ssh_private_key_file paths are resolved from the project root.
+
+    - name: Look up current connected Satellite bastion details
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        instance_ids:
+          - "{{ satellite_instance_id }}"
+      register: connected_satellite_info
+
+    - name: Verify connected Satellite bastion is running with a public IP
+      ansible.builtin.assert:
+        that:
+          - connected_satellite_info.instances | length == 1
+          - connected_satellite_info.instances[0].state.name == 'running'
+          - connected_satellite_info.instances[0].public_ip_address | default('', true) | length > 0
+        fail_msg: >-
+          Connected Satellite {{ satellite_instance_id }} must be running with a public IP
+          before it can be used as the SSH bastion. Start it and rerun this playbook.
+
+    - name: Look up current disconnected Satellite and AAP details
+      amazon.aws.ec2_instance_info:
+        region: "{{ aws_region }}"
+        instance_ids:
+          - "{{ item }}"
+      loop:
+        - "{{ disconnected_satellite_instance_id }}"
+        - "{{ aap_instance_id }}"
+      register: workflow_private_instances
+
+    - name: Verify disconnected Satellite and AAP instances are running
+      ansible.builtin.assert:
+        that:
+          - item.instances | length == 1
+          - item.instances[0].state.name == 'running'
+          - item.instances[0].private_ip_address | default('', true) | length > 0
+        fail_msg: "Instance {{ item.item }} must be running with a private IP. Start it and rerun phase 09."
+      loop: "{{ workflow_private_instances.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Refresh workflow infrastructure addresses
+      ansible.builtin.set_fact:
+        satellite_public_ip: "{{ connected_satellite_info.instances[0].public_ip_address }}"
+        satellite_private_ip: "{{ connected_satellite_info.instances[0].private_ip_address }}"
+        disconnected_satellite_private_ip: "{{ workflow_private_instances.results[0].instances[0].private_ip_address }}"
+        aap_private_ip: "{{ workflow_private_instances.results[1].instances[0].private_ip_address }}"
+
+    - name: Save current connected Satellite instance details
+      ansible.builtin.copy:
+        content: |
+          ---
+          satellite_instance_id: "{{ satellite_instance_id }}"
+          satellite_public_ip: "{{ satellite_public_ip }}"
+          satellite_private_ip: "{{ satellite_private_ip }}"
+        dest: "{{ playbook_dir }}/vars/satellite_resources.yml"
+
+    - name: Save current disconnected Satellite instance details
+      ansible.builtin.copy:
+        content: |
+          ---
+          disconnected_satellite_instance_id: "{{ disconnected_satellite_instance_id }}"
+          disconnected_satellite_private_ip: "{{ disconnected_satellite_private_ip }}"
+        dest: "{{ playbook_dir }}/vars/disconnected_satellite_resources.yml"
+
+    - name: Save current AAP instance details
+      ansible.builtin.copy:
+        content: |
+          ---
+          aap_instance_id: "{{ aap_instance_id }}"
+          aap_private_ip: "{{ aap_private_ip }}"
+        dest: "{{ playbook_dir }}/vars/aap_resources.yml"
+
+    - name: Check SSH on connected Satellite bastion
+      ansible.builtin.wait_for:
+        host: "{{ satellite_public_ip }}"
+        port: 22
+        search_regex: SSH-
+        connect_timeout: 5
+        timeout: 30
+        msg: "Cannot reach SSH on connected Satellite {{ satellite_public_ip }}:22. Check routing, security group, and SSH."
+
+    - name: Refresh private infrastructure entries in SSH config
+      ansible.builtin.blockinfile:
+        path: "{{ playbook_dir }}/.ssh_config_disconnected"
+        marker: "# {mark} MANAGED BLOCK {{ item }}"
+        block: |
+          Host {{ item }}
+            User ec2-user
+            IdentityFile "{{ aws_ssh_private_key_file }}"
+            IdentitiesOnly yes
+            BatchMode yes
+            ConnectTimeout 10
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+            ProxyCommand ssh -i {{ aws_ssh_private_key_file | quote }} -o BatchMode=yes -o ConnectTimeout=10 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -W %h:%p ec2-user@{{ satellite_public_ip }}
+        create: true
+        mode: "0600"
+      loop:
+        - "{{ disconnected_satellite_private_ip }}"
+        - "{{ aap_private_ip }}"
+
+    - name: Add disconnected Satellite to in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ disconnected_satellite_private_ip }}"
+        groups: disconnected_satellite
+        ansible_connection: ssh
+        ansible_user: ec2-user
+        ansible_ssh_private_key_file: "{{ workflow_ssh_key_path }}"
+        ansible_ssh_common_args: "-F {{ (playbook_dir ~ '/.ssh_config_disconnected') | quote }} -o ControlMaster=no -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10"
+
+    - name: Wait for SSH on disconnected Satellite via bastion
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+
+    - name: Add AAP to in-memory inventory
+      ansible.builtin.add_host:
+        name: "{{ aap_private_ip }}"
+        groups: aap
+        ansible_connection: ssh
+        ansible_user: ec2-user
+        ansible_ssh_private_key_file: "{{ workflow_ssh_key_path }}"
+        ansible_ssh_common_args: "-F {{ (playbook_dir ~ '/.ssh_config_disconnected') | quote }} -o ControlMaster=no -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10"
+
+    - name: Wait for SSH on AAP via bastion
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+      delegate_to: "{{ aap_private_ip }}"
+
+    - name: Configure non-overlapping AAP execution environment network
+      ansible.builtin.include_role:
+        name: aap_bootstrap
+        tasks_from: configure-ee-network.yml
+        apply:
+          delegate_to: "{{ aap_private_ip }}"
+
+    - name: Check Git is available on disconnected Satellite
+      ansible.builtin.command:
+        argv: [git, --version]
+      changed_when: false
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+
+    - name: Check Gitea repository access
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/v1/repos/patching-poc/patching-poc-playbooks
+        user: "{{ gitea_admin_user }}"
+        password: "{{ gitea_admin_password }}"
+        force_basic_auth: true
+        use_proxy: false
+        status_code: [200, 401, 403, 404]
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+      register: gitea_repository_check
+      no_log: true
+
+    - name: Verify configured Gitea credentials
+      ansible.builtin.assert:
+        that:
+          - gitea_repository_check.status != 401
+        fail_msg: >-
+          Gitea rejected authentication for {{ gitea_admin_user }} (HTTP 401).
+          Set gitea_admin_user and gitea_admin_password in credentials.yml to the
+          account created during phase 04's Gitea browser setup. The password
+          defaults to satellite_admin_password when not configured separately,
+          but Gitea stores its own password and does not synchronize it with Satellite.
+
+    - name: Verify Gitea repository is ready
+      ansible.builtin.assert:
+        that:
+          - gitea_repository_check.status == 200
+        fail_msg: >-
+          Gitea repository patching-poc/patching-poc-playbooks is unavailable
+          (HTTP {{ gitea_repository_check.status }}). For HTTP 403, check the
+          account's repository permissions. For HTTP 404, complete phase 04's
+          organization and repository creation, then rerun phase 09.
+
+    - name: Open managed AAP API tunnel
+      when: aap_tunnel_url is not defined
+      block:
+        - name: Close previous managed AAP API tunnel if present
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -S
+              - "{{ aap_tunnel_control_path }}"
+              - -O
+              - exit
+              - "ec2-user@{{ satellite_public_ip }}"
+          register: previous_aap_tunnel
+          changed_when: previous_aap_tunnel.rc == 0
+          failed_when: false
+
+        - name: Forward local HTTPS port to current AAP address
+          ansible.builtin.command:
+            chdir: "{{ playbook_dir }}/.."
+            argv:
+              - ssh
+              - -M
+              - -S
+              - "{{ aap_tunnel_control_path }}"
+              - -f
+              - -N
+              - -L
+              - "127.0.0.1:{{ aap_tunnel_local_port }}:{{ aap_private_ip }}:443"
+              - -i
+              - "{{ workflow_ssh_key_path }}"
+              - -o
+              - IdentitiesOnly=yes
+              - -o
+              - BatchMode=yes
+              - -o
+              - ExitOnForwardFailure=yes
+              - -o
+              - ConnectTimeout=10
+              - -o
+              - ServerAliveInterval=30
+              - -o
+              - ServerAliveCountMax=3
+              - -o
+              - StrictHostKeyChecking=no
+              - -o
+              - UserKnownHostsFile=/dev/null
+              - "ec2-user@{{ satellite_public_ip }}"
+          changed_when: true
+
+    - name: Wait for AAP Gateway API
+      ansible.builtin.uri:
+        url: "{{ aap_gw_url }}/api/gateway/v1/ping/"
+        validate_certs: false
+        use_proxy: false
+        status_code: 200
+      register: aap_gateway_ping
+      retries: 12
+      delay: 5
+      until: aap_gateway_ping.status == 200
 
   tasks:
     # --- Gateway-level resources (ansible.platform) ---
@@ -91,6 +350,19 @@
           satellite_username: "{{ disconnected_satellite_admin_user }}"
           satellite_password: "{{ disconnected_satellite_admin_password }}"
         state: present
+      no_log: true
+
+    - name: Create built-in Satellite inventory credential
+      ansible.controller.credential:
+        name: "Satellite 6.19 Inventory"
+        organization: "Patching-POC"
+        credential_type: "Red Hat Satellite 6"
+        inputs:
+          host: "https://{{ disconnected_satellite_hostname }}"
+          username: "{{ disconnected_satellite_admin_user }}"
+          password: "{{ disconnected_satellite_admin_password }}"
+        state: present
+      no_log: true
 
     - name: Create Machine credential for managed hosts
       ansible.controller.credential:
@@ -99,31 +371,80 @@
         credential_type: "Machine"
         inputs:
           username: ec2-user
-          ssh_key_data: "{{ lookup('file', playbook_dir ~ '/../' ~ aws_ssh_private_key_file) }}"
+          ssh_key_data: "{{ lookup('file', workflow_ssh_key_path) }}"
           become_method: sudo
         state: present
+      no_log: true
 
-    - name: Push playbooks to Gitea on disconnected Satellite
-      ansible.builtin.shell: |
-        set -e
-        WORK=$(mktemp -d)
-        cp -r {{ playbook_dir }}/../playbooks {{ playbook_dir }}/../roles {{ playbook_dir }}/../inventory "$WORK/"
-        cd "$WORK"
-        git init -b main
-        git config user.email "admin@patching-poc.internal"
-        git config user.name "Patching POC"
-        git add -A
-        git commit -m "Playbook sync $(date +%Y%m%d-%H%M%S)"
-        git remote add origin http://gitea-admin:{{ satellite_admin_password | urlencode }}@localhost:3000/patching-poc/patching-poc-playbooks.git
-        git push -f origin main
-        rm -rf "$WORK"
+    - name: Create temporary project staging directory on disconnected Satellite
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: patching-poc-project-
       delegate_to: "{{ disconnected_satellite_private_ip }}"
-      delegate_facts: false
-      vars:
-        ansible_user: ec2-user
-        ansible_ssh_private_key_file: "{{ aws_ssh_private_key_file }}"
-        ansible_ssh_common_args: "-F playbooks/.ssh_config_disconnected -o ControlMaster=no"
-      changed_when: true
+      register: gitea_staging
+
+    - name: Sync runtime playbooks to Gitea
+      delegate_to: "{{ disconnected_satellite_private_ip }}"
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+        GIT_CONFIG_COUNT: "1"
+        GIT_CONFIG_KEY_0: http.extraHeader
+        GIT_CONFIG_VALUE_0: "Authorization: Basic {{ (gitea_admin_user ~ ':' ~ gitea_admin_password) | b64encode }}"
+      # Authentication stays out of the repository URL and Git configuration.
+      no_log: true
+      block:
+        - name: Clone existing Gitea main branch into staging
+          ansible.builtin.command:
+            argv:
+              - git
+              - clone
+              - --single-branch
+              - --branch
+              - main
+              - "{{ gitea_local_repo_url }}"
+              - "{{ gitea_staging.path }}/repo"
+          changed_when: false
+
+        - name: Create runtime playbooks directory
+          ansible.builtin.file:
+            path: "{{ gitea_staging.path }}/repo/playbooks"
+            state: directory
+            mode: "0755"
+
+        # Copy reads src from the controller. Publish only the runtime entry
+        # points; deployment state, credentials, inventory and SSH config stay local.
+        - name: Stage runtime playbooks from controller checkout
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/{{ item }}"
+            dest: "{{ gitea_staging.path }}/repo/playbooks/{{ item }}"
+            mode: "0644"
+          loop:
+            - patch-publish-cv.yml
+            - patch-promote.yml
+            - patch-apply.yml
+            - patch-validate.yml
+
+        - name: Commit and push runtime playbook changes
+          ansible.builtin.shell:
+            chdir: "{{ gitea_staging.path }}/repo"
+            cmd: |
+              set -eu
+              git add -- playbooks/patch-*.yml
+              if git diff --cached --quiet; then
+                exit 0
+              fi
+              git -c user.email=admin@patching-poc.internal -c user.name='Patching POC' \
+                commit -m 'Sync patching runtime playbooks'
+              git push origin main
+              echo PATCHING_PROJECT_UPDATED
+          register: gitea_push
+          changed_when: "'PATCHING_PROJECT_UPDATED' in gitea_push.stdout"
+
+      always:
+        - name: Remove temporary Gitea staging directory
+          ansible.builtin.file:
+            path: "{{ gitea_staging.path }}"
+            state: absent
 
     - name: Create project from Gitea repository
       ansible.controller.project:
@@ -133,6 +454,9 @@
         scm_url: "{{ gitea_repo_url }}"
         scm_branch: main
         scm_update_on_launch: true
+        # Retry an existing failed project sync after repairing connectivity.
+        update_project: true
+        wait: true
         state: present
 
     - name: Create dynamic inventory from Satellite
@@ -147,14 +471,22 @@
         inventory: "Satellite Managed Hosts"
         organization: "Patching-POC"
         source: satellite6
-        credential: "Satellite 6.19"
+        credential: "Satellite 6.19 Inventory"
         source_vars:
+          validate_certs: false
           group_prefix: "satellite_"
+          vars_prefix: foreman_
+          legacy_hostvars: false
+          want_content_facet_attributes: true
+          want_ipv4: true
+          host_filters: 'organization="{{ disconnected_satellite_organization }}" and content_view="RHEL10"'
+          compose:
+            ansible_host: foreman_ipv4 | default(foreman_ip, true)
           keyed_groups:
-            - key: foreman.lifecycle_environment_name
+            - key: foreman_content_attributes.lifecycle_environment_name | default(foreman_content_facet_attributes.lifecycle_environment_name)
               prefix: lce
               separator: "_"
-            - key: foreman.content_view_name
+            - key: foreman_content_attributes.content_view_name | default(foreman_content_facet_attributes.content_view_name)
               prefix: cv
               separator: "_"
         update_on_launch: true
@@ -172,7 +504,7 @@
           - "Satellite 6.19"
         extra_vars:
           content_view_name: RHEL10
-          satellite_organization: Patching-POC
+          satellite_organization: "{{ disconnected_satellite_organization }}"
         state: present
 
     - name: Create Job Template - Promote to Dev
@@ -187,7 +519,7 @@
         extra_vars:
           target_environment: Dev
           content_view_name: RHEL10
-          satellite_organization: Patching-POC
+          satellite_organization: "{{ disconnected_satellite_organization }}"
         state: present
 
     - name: Create Job Template - Promote to QA
@@ -202,7 +534,7 @@
         extra_vars:
           target_environment: QA
           content_view_name: RHEL10
-          satellite_organization: Patching-POC
+          satellite_organization: "{{ disconnected_satellite_organization }}"
         state: present
 
     - name: Create Job Template - Promote to Prod
@@ -217,7 +549,7 @@
         extra_vars:
           target_environment: Prod
           content_view_name: RHEL10
-          satellite_organization: Patching-POC
+          satellite_organization: "{{ disconnected_satellite_organization }}"
         state: present
 
     - name: Create Job Template - Apply Patches (Dev)
@@ -261,14 +593,17 @@
 
     - name: Create Job Template - Validate Hosts
       ansible.controller.job_template:
-        name: "Patch - Validate Hosts"
+        name: "Patch - Validate Hosts ({{ item }})"
         organization: "Patching-POC"
         project: "Patching POC Playbooks"
         playbook: "playbooks/patch-validate.yml"
         inventory: "Satellite Managed Hosts"
+        limit: "lce_{{ item }}"
         credentials:
           - "Patching POC SSH Key"
+          - "Satellite 6.19"
         state: present
+      loop: [Dev, QA, Prod]
 
     - name: Create Patching Workflow Template
       ansible.controller.workflow_job_template:
@@ -306,7 +641,7 @@
                 - identifier: validate_dev
           - identifier: validate_dev
             unified_job_template:
-              name: "Patch - Validate Hosts"
+              name: "Patch - Validate Hosts (Dev)"
               organization:
                 name: "Patching-POC"
               type: job_template
@@ -314,7 +649,8 @@
               success_nodes:
                 - identifier: approve_qa
           - identifier: approve_qa
-            approval_node:
+            unified_job_template:
+              type: workflow_approval
               name: "Approve QA Promotion"
               description: "Approve promotion of patches from Dev to QA"
               timeout: 0
@@ -341,7 +677,7 @@
                 - identifier: validate_qa
           - identifier: validate_qa
             unified_job_template:
-              name: "Patch - Validate Hosts"
+              name: "Patch - Validate Hosts (QA)"
               organization:
                 name: "Patching-POC"
               type: job_template
@@ -349,7 +685,8 @@
               success_nodes:
                 - identifier: approve_prod
           - identifier: approve_prod
-            approval_node:
+            unified_job_template:
+              type: workflow_approval
               name: "Approve Prod Promotion"
               description: "Approve promotion of patches from QA to Prod"
               timeout: 0
@@ -376,15 +713,18 @@
                 - identifier: validate_prod
           - identifier: validate_prod
             unified_job_template:
-              name: "Patch - Validate Hosts"
+              name: "Patch - Validate Hosts (Prod)"
               organization:
                 name: "Patching-POC"
               type: job_template
         state: present
 
-    - name: Create schedule for weekly Dev/QA patching
+    - name: Create schedule for weekly patching with QA and Prod approvals
       ansible.controller.schedule:
         name: "Weekly Patch Cycle (Dev/QA)"
+        # Keep the existing schedule name so reruns update it rather than
+        # leaving a second enabled schedule for the same workflow.
+        description: "Weekly Dev/QA/Prod workflow; manual approval before QA and Prod promotion"
         unified_job_template: "RHEL 10 Patching Cadence"
-        rrule: "DTSTART:20260901T060000Z RRULE:FREQ=WEEKLY;BYDAY=TU"
+        rrule: "DTSTART:20260901T060000Z RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=TU"
         state: present

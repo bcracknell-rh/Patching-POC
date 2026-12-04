@@ -39,6 +39,10 @@ controller_admin_password='{{ aap_admin_password }}'
 controller_pg_host='{{ aap_hostname }}'
 controller_pg_password='{{ aap_pg_password }}'
 controller_percent_memory_capacity=0.5
+controller_container_label='{{ aap_controller_container_label }}'
+# Keep job-container networking separate from the private AWS subnet.
+{% set controller_run_options = ['--network', 'slirp4netns:enable_ipv6=true,cidr=' ~ aap_ee_network_cidr, '--security-opt', 'label=' ~ aap_controller_container_label] %}
+controller_extra_settings={{ [{'setting': 'DEFAULT_CONTAINER_RUN_OPTIONS', 'value': controller_run_options}] }}
 
 # Automation hub
 hub_admin_password='{{ aap_admin_password }}'

@@ -226,6 +226,9 @@
       async: 3600
       poll: 60
 
+- name: Configure execution environment networking
+  ansible.builtin.include_tasks: configure-ee-network.yml
+
 - name: Wait for AAP Controller to be accessible
   ansible.builtin.uri:
     url: "https://127.0.0.1/api/gateway/v1/ping/"
