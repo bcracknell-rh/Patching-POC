@@ -160,8 +160,8 @@ ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 #     -o StrictHostKeyChecking=no \
 #     -o UserKnownHostsFile=/dev/null ec2-user@<satellite_public_ip>
 # Browse to http://localhost:3000 and complete the install wizard.
-# Use gitea_admin_user/gitea_admin_password from credentials.yml for the admin
-# account. If gitea_admin_password is omitted, the playbooks use satellite_admin_password.
+# Use gitea_admin_user from credentials.yml for the admin account and set its
+# password to match satellite_admin_password.
 # Then rerun from the beginning to rebuild the in-memory inventory:
 #   ansible-playbook playbooks/04-deploy-disconnected-satellite.yml
 
@@ -247,7 +247,6 @@ satellite_manifest_path: "/tmp/manifest.zip"
 
 # Gitea (must match the account created during phase 04 browser setup)
 gitea_admin_user: "gitea-admin"
-gitea_admin_password: "CHANGE_ME"
 
 # AWS
 aws_key_name: patching-poc
@@ -255,11 +254,10 @@ aws_key_name: patching-poc
 
 ```
 
-Gitea maintains its own account password. For an existing installation, set
-`gitea_admin_user` and `gitea_admin_password` in `credentials.yml` to the login
-that works in Gitea. If the password variable is omitted, phases 04 and 09 fall
-back to `satellite_admin_password`; this works only if the Gitea account uses that
-same password. Updating `credentials.yml` does not reset the Gitea account.
+During Gitea's browser setup, set the admin password to the same value as
+`satellite_admin_password` in `credentials.yml`. Phases 04 and 09 use this password
+for Gitea authentication by default. Gitea stores its password independently, so
+later changes to the Satellite password must also be applied to the Gitea account.
 
 
 
