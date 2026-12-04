@@ -43,7 +43,10 @@
 
     - name: Verify connectivity to Satellite
       ansible.builtin.uri:
-        url: "https://{{ satellite_private_ip | default(groups['satellite'][0]) }}/rhsm"
+        url: "{{ satellite_server_url }}/api/v2/status"
+        user: "{{ satellite_username }}"
+        password: "{{ satellite_password }}"
+        force_basic_auth: true
         validate_certs: false
         status_code: 200
       register: sat_connectivity
