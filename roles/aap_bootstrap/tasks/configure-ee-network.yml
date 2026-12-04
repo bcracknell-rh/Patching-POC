@@ -1,0 +1,61 @@
+---
+# Also included by phase 09 to repair AAP installations made before the
+# installer inventory specified a non-overlapping job-container subnet.
+- name: Verify execution environment subnet does not overlap the VPC
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import ipaddress
+        import sys
+        container = ipaddress.ip_network(sys.argv[1])
+        vpc = ipaddress.ip_network(sys.argv[2])
+        if container.version != 4 or container.overlaps(vpc):
+            sys.exit('aap_ee_network_cidr must be an IPv4 subnet outside aws_vpc_cidr')
+      - "{{ aap_ee_network_cidr }}"
+      - "{{ aws_vpc_cidr }}"
+  changed_when: false
+
+- name: Look up AAP installation user's home and UID
+  ansible.builtin.getent:
+    database: passwd
+    key: "{{ aap_install_user }}"
+  register: aap_install_account
+
+- name: Repair existing Controller job-container subnet
+  ansible.builtin.replace:
+    path: "{{ aap_install_account.ansible_facts.getent_passwd[aap_install_user][4] }}/aap/controller/etc/settings.py"
+    regexp: 'slirp4netns:enable_ipv6=true(?:,cidr=[0-9./]+)?'
+    replace: "slirp4netns:enable_ipv6=true,cidr={{ aap_ee_network_cidr }}"
+  register: aap_ee_network_repair
+  # settings.py also contains credentials; suppress diffs and module output.
+  diff: false
+  no_log: true
+
+- name: Reload Controller after changing job-container networking
+  when: aap_ee_network_repair is changed
+  block:
+    - name: Restart Controller task and web user services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        scope: user
+        state: restarted
+      become: true
+      become_user: "{{ aap_install_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ aap_install_account.ansible_facts.getent_passwd[aap_install_user][1] }}"
+      loop:
+        - automation-controller-task.service
+        - automation-controller-web.service
+
+    - name: Wait for Controller API after network configuration reload
+      ansible.builtin.uri:
+        url: https://127.0.0.1/api/controller/v2/ping/
+        validate_certs: false
+        use_proxy: false
+        status_code: 200
+      register: aap_controller_network_ping
+      retries: 18
+      delay: 5
+      until: aap_controller_network_ping.status == 200
